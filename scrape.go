@@ -129,6 +129,11 @@ func ScrapeDay(ctx context.Context, client *http.Client, m time.Month, d int, on
 				desc = desc[:found[0]]
 			}
 			desc = strings.TrimSpace(desc)
+						if open := strings.LastIndex(desc, "("); open != -1 && !strings.Contains(desc[open:], ")") {
+				desc = strings.TrimSpace(desc[:open])
+			}
+			desc = strings.TrimRight(desc, ",;:")
+			desc = strings.TrimSpace(desc)
 
 			err = onPerson(ctx, href, title, desc)
 			if err != nil {
