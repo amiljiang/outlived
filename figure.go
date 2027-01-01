@@ -3,13 +3,33 @@ package outlived
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"sort"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/datastore"
 	"github.com/pkg/errors"
 	"google.golang.org/api/iterator"
 )
+
+// normalizeLink canonicalizes a Wikipedia page path so percent-encoded
+// and unencoded variants map to the same Datastore key.
+func normalizeLink(link string) string {
+	link = strings.TrimSpace(link)
+	link = strings.TrimPrefix(link, "./")
+	link = strings.TrimPrefix(link, "/wiki/")
+	if unescaped, err := url.PathUnescape(link); err == nil {
+		link = unescaped
+	}
+	return link
+}
+
+// figureIdentity returns a deduplication key independent of Wikipedia
+// URL encoding or redirect aliases.
+func figureIdentity(f *Figure) string {
+	return fmt.Sprintf("%s|%s|%s", strings.TrimSpace(f.Name), f.Born.YYYYMMDD(), f.Died.YYYYMMDD())
+}
 
 // Figure is a historical figure.
 type Figure struct {
@@ -63,7 +83,10 @@ func FiguresAliveFor(ctx context.Context, client *datastore.Client, days, limit 
 func FiguresAliveForAtMost(ctx context.Context, client *datastore.Client, days, limit int) ([]*Figure, error) {
 	q := datastore.NewQuery("Figure").Filter("DaysAlive <=", days).Order("-DaysAlive").Order("-Pageviews")
 	it := client.Run(ctx, q)
-	var figures []*Figure
+	var (
+		figures []*Figure
+		seen    = make(map[string]struct{})
+	)
 	for len(figures) < limit {
 		var fig Figure
 		_, err := it.Next(&fig)
@@ -73,6 +96,11 @@ func FiguresAliveForAtMost(ctx context.Context, client *datastore.Client, days, 
 		if err != nil {
 			return nil, errors.Wrap(err, "iterating")
 		}
+		id := figureIdentity(&fig)
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
 		figures = append(figures, &fig)
 	}
 	sort.Slice(figures, func(i, j int) bool {
@@ -83,12 +111,28 @@ func FiguresAliveForAtMost(ctx context.Context, client *datastore.Client, days, 
 
 func FiguresDiedOn(ctx context.Context, client *datastore.Client, mon time.Month, day int, limit int) ([]*Figure, error) {
 	q := datastore.NewQuery("Figure").Filter("Died.M =", int(mon)).Filter("Died.D =", day).Order("-Pageviews")
-	if limit > 0 {
-		q = q.Limit(limit)
+	it := client.Run(ctx, q)
+	var (
+		figures []*Figure
+		seen    = make(map[string]struct{})
+	)
+	for limit <= 0 || len(figures) < limit {
+		var fig Figure
+		_, err := it.Next(&fig)
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			return nil, errors.Wrap(err, "querying figures")
+		}
+		id := figureIdentity(&fig)
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		figures = append(figures, &fig)
 	}
-	var figures []*Figure
-	_, err := client.GetAll(ctx, q, &figures)
-	return figures, errors.Wrap(err, "querying figures")
+	return figures, nil
 }
 
 const multiLimit = 500
@@ -96,14 +140,21 @@ const multiLimit = 500
 func ReplaceFigures(ctx context.Context, client *datastore.Client, figures []*Figure) error {
 	// Remove duplicates from figures.
 	var (
-		seen    = make(map[string]struct{})
-		deduped []*Figure
+		seenLinks = make(map[string]struct{})
+		seenIDs   = make(map[string]struct{})
+		deduped   []*Figure
 	)
 	for _, fig := range figures {
-		if _, ok := seen[fig.Link]; ok {
+		fig.Link = normalizeLink(fig.Link)
+		id := figureIdentity(fig)
+		if _, ok := seenLinks[fig.Link]; ok {
 			continue
 		}
-		seen[fig.Link] = struct{}{}
+		if _, ok := seenIDs[id]; ok {
+			continue
+		}
+		seenLinks[fig.Link] = struct{}{}
+		seenIDs[id] = struct{}{}
 		deduped = append(deduped, fig)
 	}
 	figures = deduped
